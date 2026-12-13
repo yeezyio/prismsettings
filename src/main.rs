@@ -16,7 +16,7 @@ mod ui;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -70,6 +70,11 @@ fn open_main_window(cx: &mut App, engine: Arc<PrismEngine>) {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    // If PrismSettings is already running (e.g. minimized in the system tray), focus/reopen its window.
+    if tray::activate_existing_instance() {
+        return;
+    }
+
     let cfg = AppConfig::load();
     let start_minimized = cfg.start_minimized;
 
@@ -97,7 +102,10 @@ fn main() {
     let bg_tray = Arc::clone(&tray);
     let bg_osd = Arc::clone(&osd);
 
-    application().with_assets(PrismAssets).run(move |cx: &mut App| {
+    application()
+        .with_assets(PrismAssets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
         // Handle window close: either stay alive in tray (0 GPU cost!) or exit cleanly
         cx.on_window_closed(move |cx, _window_id| {
             // Turn off Live Preview if window closed

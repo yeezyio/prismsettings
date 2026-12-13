@@ -16,11 +16,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -31,7 +31,25 @@ use crate::i18n::Strings;
 
 const WM_TRAY_CALLBACK: u32 = 0x8000 + 41; // WM_APP + 41
 const WM_TRAY_QUIT: u32 = 0x8000 + 42;
+const WM_TRAY_SHOW: u32 = 0x8000 + 43;
 const TRAY_ICON_ID: u32 = 1;
+
+const TRAY_CLASS_NAME: &str = "PrismSettingsTrayClass\0";
+
+/// If another PrismSettings instance is already running (for example, minimized to the system tray),
+/// ask it to reopen/focus its main window and return `true`.
+pub fn activate_existing_instance() -> bool {
+    let class_name: Vec<u16> = TRAY_CLASS_NAME.encode_utf16().collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                let _ = PostMessageW(Some(hwnd), WM_TRAY_SHOW, WPARAM(0), LPARAM(0));
+                return true;
+            }
+        }
+    }
+    false
+}
 
 const CMD_SHOW: u32 = 1001;
 const CMD_TOGGLE_MASTER: u32 = 1002;
@@ -71,7 +89,9 @@ impl TrayService {
     }
 
     fn run_loop(self: Arc<Self>, engine: Arc<PrismEngine>) {
-        let class_name: Vec<u16> = "PrismSettingsTrayClass\0".encode_utf16().collect();
+        let class_name: Vec<u16> = TRAY_CLASS_NAME.encode_utf16().collect();
+        let taskbar_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr())) };
         let hinstance: HINSTANCE = unsafe {
             GetModuleHandleW(None)
                 .map(|m| HINSTANCE(m.0))
@@ -109,18 +129,8 @@ impl TrayService {
         };
 
         let hicon = create_tray_hicon();
-        let state = Box::new(TrayState { engine });
-        let state_ptr = Box::into_raw(state);
-        unsafe {
-            SetWindowLongPtrW(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                state_ptr as isize,
-            );
-        }
-        self.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
 
-        // Add icon to notification area
+        // Prepare notification area icon payload
         let mut nid = NOTIFYICONDATAW::default();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -132,6 +142,23 @@ impl TrayService {
         for (dst, &src) in nid.szTip.iter_mut().zip(tip.iter()) {
             *dst = src;
         }
+
+        let state = Box::new(TrayState {
+            engine,
+            nid,
+            taskbar_created_msg,
+        });
+        let state_ptr = Box::into_raw(state);
+        unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                state_ptr as isize,
+            );
+        }
+        self.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+
+        // Add icon to notification area
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
@@ -158,6 +185,8 @@ impl TrayService {
 
 struct TrayState {
     engine: Arc<PrismEngine>,
+    nid: NOTIFYICONDATAW,
+    taskbar_created_msg: u32,
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -175,6 +204,12 @@ unsafe extern "system" fn tray_wnd_proc(
 
     if !ptr.is_null() {
         let state = unsafe { &mut *ptr };
+        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_ADD, &state.nid);
+            }
+            return LRESULT(0);
+        }
         match msg {
             WM_TRAY_CALLBACK => {
                 let event = (lparam.0 & 0xFFFF) as u32;
@@ -187,6 +222,10 @@ unsafe extern "system" fn tray_wnd_proc(
                     }
                     _ => {}
                 }
+                return LRESULT(0);
+            }
+            WM_TRAY_SHOW => {
+                state.engine.notify_show_window();
                 return LRESULT(0);
             }
             WM_TRAY_QUIT => {
@@ -259,6 +298,7 @@ fn show_tray_menu(hwnd: HWND, engine: &Arc<PrismEngine>) {
             None,
         )
         .0 as u32;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
 
         match cmd {

@@ -1,6 +1,6 @@
 [package]
 name = "prism-settings"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Per-process display color, gamma LUT, and Digital Vibrance manager built with Rust + GPUI"
 
